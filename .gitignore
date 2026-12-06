@@ -9,6 +9,7 @@ __pycache__/
 Thumbs.db
 npm-debug.log*
 results/
+*.zip
 
 # Local environments and credentials
 .env.*

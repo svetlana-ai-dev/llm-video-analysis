@@ -1,80 +1,133 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
 import os
+import subprocess
 import tempfile
-import time
 from pathlib import Path
+from typing import AsyncIterator
 
-from fastapi import APIRouter, File, HTTPException, UploadFile, Response
-from fastapi.responses import FileResponse
-from app.services.result_storage import list_archive, load_archive
-
+import imageio_ffmpeg
+from fastapi import APIRouter
+from fastapi.responses import StreamingResponse
+from openai import OpenAI
 from pydantic import BaseModel, Field
 
-from app.models.schemas import AnalysisResponse
-from app.services.analysis_pipeline import analyze_path
+from app.models.schemas import SpeechMetrics
 from app.services.cloud_download import DownloadError, download_video
+from app.services.meeting_summary import MeetingSummaryAnalyzer
 
-router = APIRouter(prefix="/api")
-ALLOWED_SUFFIXES = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
-
-
-@router.post("/analyze", response_model=AnalysisResponse)
-def analyze_video(response: Response, file: UploadFile = File(...)) -> AnalysisResponse:
-    started = time.perf_counter()
-    suffix = Path(file.filename or "video.mp4").suffix.lower()
-    if suffix not in ALLOWED_SUFFIXES:
-        raise HTTPException(415, "Поддерживаются MP4, MOV, WebM, MKV, AVI и M4V")
-    max_bytes = int(os.getenv("MAX_UPLOAD_MB", "500")) * 1024 * 1024
-    with tempfile.TemporaryDirectory(prefix="llm_video_") as temp_dir:
-        video_path = Path(temp_dir) / f"input{suffix}"
-        size = 0
-        with video_path.open("wb") as target:
-            while chunk := file.file.read(1024 * 1024):
-                size += len(chunk)
-                if size > max_bytes:
-                    raise HTTPException(413, f"Файл превышает лимит {max_bytes // 1024 // 1024} МБ")
-                target.write(chunk)
-        return analyze_path(video_path, file.filename or "video", response, started)
+router = APIRouter()
 
 
 class CloudVideoInput(BaseModel):
-    url: str = Field(min_length=1, max_length=4096)
+    url: str = Field(min_length=8, max_length=4096)
+    known_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
-@router.post("/analyze-url", response_model=AnalysisResponse)
-def analyze_cloud_video(data: CloudVideoInput, response: Response) -> AnalysisResponse:
-    started = time.perf_counter()
-    max_bytes = int(os.getenv("MAX_UPLOAD_MB", "500")) * 1024 * 1024
-    with tempfile.TemporaryDirectory(prefix="llm_cloud_") as temp_dir:
+def _event(payload: dict) -> str:
+    return json.dumps(payload, ensure_ascii=False) + "\n"
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+async def _meeting_events(url: str, known_hash: str | None) -> AsyncIterator[str]:
+    """Stream honest stage updates while one short meeting is processed."""
+    if not os.getenv("OPENAI_API_KEY"):
+        yield _event({"status": "error", "message": "На сервере не настроен ключ для распознавания речи и AI-конспекта."})
+        return
+
+    with tempfile.TemporaryDirectory(prefix="meeting_") as workdir:
+        folder = Path(workdir)
         try:
-            downloaded = download_video(data.url, Path(temp_dir), max_bytes)
+            yield _event({"status": "downloading", "message": "Получение файла из облака"})
+            downloaded = await asyncio.to_thread(
+                download_video,
+                url,
+                folder,
+                int(os.getenv("MAX_CLOUD_MB", "300")) * 1024 * 1024,
+            )
+            digest = await asyncio.to_thread(_sha256_file, downloaded.path)
+            if digest == known_hash:
+                yield _event({"status": "duplicate", "sha256": digest})
+                return
+
+            yield _event({"status": "transcribing", "message": "Распознавание речи"})
+            audio_path = folder / "meeting.mp3"
+            command = [
+                imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-i", str(downloaded.path),
+                "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k", str(audio_path),
+            ]
+            process = await asyncio.to_thread(
+                subprocess.run, command, capture_output=True, text=True, timeout=150
+            )
+            if process.returncode != 0 or not audio_path.exists() or audio_path.stat().st_size == 0:
+                raise ValueError("В видео не найдена пригодная аудиодорожка.")
+            if audio_path.stat().st_size > 24 * 1024 * 1024:
+                raise ValueError("Аудиодорожка больше лимита распознавания. Для демонстрации возьмите более короткое видео.")
+
+            def transcribe() -> str:
+                with audio_path.open("rb") as audio:
+                    result = OpenAI(timeout=120, max_retries=1).audio.transcriptions.create(
+                        model=os.getenv("OPENAI_TRANSCRIPTION_MODEL", "whisper-1"),
+                        file=audio,
+                        response_format="text",
+                    )
+                return str(result).strip()
+
+            transcript = await asyncio.to_thread(transcribe)
+            if not transcript:
+                raise ValueError("Распознавание завершилось без текста. Проверьте звук в записи.")
+
+            yield _event({"status": "summarizing", "message": "AI-анализ транскрипции"})
+            speech = SpeechMetrics(
+                status="completed",
+                transcription_model=os.getenv("OPENAI_TRANSCRIPTION_MODEL", "whisper-1"),
+                transcript=transcript,
+            )
+            summary = await asyncio.to_thread(MeetingSummaryAnalyzer().generate, speech)
+            if summary.status != "completed" or summary.content is None:
+                raise ValueError(summary.message or "Не удалось составить конспект.")
+
+            yield _event({
+                "status": "done",
+                "result": {
+                    "filename": downloaded.filename,
+                    "sha256": digest,
+                    "transcript": transcript,
+                    "summary": summary.content.model_dump(mode="json"),
+                    "transcription_model": speech.transcription_model,
+                    "summary_model": summary.model,
+                },
+            })
         except DownloadError as exc:
-            raise HTTPException(exc.status_code, str(exc)) from exc
-        return analyze_path(downloaded.path, downloaded.filename, response, started)
+            yield _event({"status": "error", "message": str(exc)})
+        except subprocess.TimeoutExpired:
+            yield _event({"status": "error", "message": "Не удалось извлечь аудио за отведённое время. Попробуйте укоротить видео."})
+        except Exception as exc:
+            message = str(exc).strip() or "Не удалось обработать запись. Проверьте ссылку и попробуйте ещё раз."
+            if len(message) > 350:
+                message = message[:350] + "…"
+            yield _event({"status": "error", "message": message})
 
 
-@router.get("/archive")
-def archive_list():
-    return list_archive()
+@router.get("/health")
+def api_health() -> dict:
+    return {"status": "ok", "openai_configured": bool(os.getenv("OPENAI_API_KEY"))}
 
 
-def _get_record(record_id: str):
-    try:
-        return load_archive(record_id)
-    except FileNotFoundError as exc:
-        raise HTTPException(404, str(exc)) from exc
-
-
-@router.get("/archive/{record_id}")
-def archive_detail(record_id: str):
-    metadata, result, _ = _get_record(record_id)
-    return {"metadata": metadata, "result": result}
-
-
-@router.get("/archive/{record_id}/video")
-def archive_video(record_id: str):
-    _, _, source = _get_record(record_id)
-    if source is None:
-        raise HTTPException(404, "Исходное видео не сохранено")
-    return FileResponse(source)
+@router.post("/analyze-url")
+async def analyze_cloud_video(data: CloudVideoInput) -> StreamingResponse:
+    return StreamingResponse(
+        _meeting_events(data.url.strip(), data.known_hash),
+        media_type="application/x-ndjson; charset=utf-8",
+        headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
+    )
